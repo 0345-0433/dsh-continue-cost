@@ -235,6 +235,8 @@
     turnsYellow: 10,
     costGreen: 0.05,
     costYellow: 0.15,
+    totalGreen: 0.5,
+    totalYellow: 2,
   }
 
   const ZH = {
@@ -246,6 +248,12 @@
     'panel.title': '续聊差价估算',
     'panel.turns': '已完成轮数',
     'panel.extra': '差额（继续 − 新开）',
+    'panel.totalPaid': '本会话已付输入费',
+    'panel.totalFresh': '若每轮都新开（同一轮内容）',
+    'panel.total': '累计因上下文多花',
+    'panel.totalSpan': '覆盖轮数',
+    'panel.totalSplit': '累计用量时段',
+    'panel.totalNote': '累计 = 本会话实测输入 token − 每轮都新开所需的输入（系统提示 + 工具 × 轮数 + 一次历史）。用量按采样时刻（至少每 30 秒一次，峰谷切换点也会立刻采样）当时的峰价或谷价计入，不做全程平均；窗口隐藏或休眠的那一段会在恢复时按当时的时段计入。累加全在本机完成；刷新或重开页面后从当前时刻重新累计，已有用量记入当时时段。实际以账户扣费为准。',
     'panel.continue': '继续当前对话（下一轮上下文）',
     'panel.fresh': '新开对话（同一轮上下文）',
     'panel.history': '历史上下文',
@@ -286,6 +294,7 @@
     'settings.title': '阈值设置',
     'settings.turns': '对话轮数',
     'settings.cost': '多花金额',
+    'settings.total': '累计多花',
     'settings.green': '绿色上限',
     'settings.yellow': '黄色上限',
     'settings.unitTurns': '轮',
@@ -305,6 +314,12 @@
     'panel.title': 'Carry-over delta estimate',
     'panel.turns': 'Completed turns',
     'panel.extra': 'Delta (continue − fresh)',
+    'panel.totalPaid': 'Input paid this session',
+    'panel.totalFresh': 'If every turn started fresh',
+    'panel.total': 'Extra paid for carry-over',
+    'panel.totalSpan': 'Turns covered',
+    'panel.totalSplit': 'Usage by tariff',
+    'panel.totalNote': 'Total = measured session input tokens − what starting every turn fresh would need (system prompt + tools × turns + one history). Usage is stamped with the peak or off-peak rate in force at each sample (at least every 30 s, and right at each tariff boundary) rather than one session-wide average; a stretch spent while the window was hidden or the machine slept is stamped when it resumes. The accumulation is local: reloading restarts it from that moment, attributing the existing usage to the tariff then. Actual billing may differ.',
     'panel.continue': 'Continue this chat (next-turn context)',
     'panel.fresh': 'Fresh chat (same-turn context)',
     'panel.history': 'History context',
@@ -345,6 +360,7 @@
     'settings.title': 'Thresholds',
     'settings.turns': 'Turns',
     'settings.cost': 'Extra cost',
+    'settings.total': 'Session total',
     'settings.green': 'Green up to',
     'settings.yellow': 'Yellow up to',
     'settings.unitTurns': 'turns',
@@ -369,7 +385,8 @@
    */
   function normalizeSettings(raw) {
     const source = raw !== null && typeof raw === 'object' ? raw : {}
-    const metric = source.metric === 'cost' ? 'cost' : 'turns'
+    const metric =
+      source.metric === 'cost' || source.metric === 'total' ? source.metric : 'turns'
     const turnsGreen = Math.round(nonNegative(source.turnsGreen, DEFAULT_SETTINGS.turnsGreen))
     const turnsYellow = Math.max(
       turnsGreen,
@@ -377,7 +394,9 @@
     )
     const costGreen = nonNegative(source.costGreen, DEFAULT_SETTINGS.costGreen)
     const costYellow = Math.max(costGreen, nonNegative(source.costYellow, DEFAULT_SETTINGS.costYellow))
-    return { metric, turnsGreen, turnsYellow, costGreen, costYellow }
+    const totalGreen = nonNegative(source.totalGreen, DEFAULT_SETTINGS.totalGreen)
+    const totalYellow = Math.max(totalGreen, nonNegative(source.totalYellow, DEFAULT_SETTINGS.totalYellow))
+    return { metric, turnsGreen, turnsYellow, costGreen, costYellow, totalGreen, totalYellow }
   }
 
   /** @returns settings remembered by this browser, or the defaults. */
@@ -538,41 +557,72 @@
    * @param params - live projections and the current tariff.
    * @returns the estimate and the figures behind it.
    */
-  function estimateNextTurn(params) {
-    const { usage, breakdown, pressure, selection, peak } = params
-    const tariffs = pricingOf(selection)
-    const tariff = tariffs === undefined ? undefined : tariffs[peak ? 'peak' : 'off']
-    const systemTokens = countOf(breakdown?.systemTokens)
-    const toolsTokens = countOf(breakdown?.toolsTokens)
-    const baseTokens = systemTokens + toolsTokens
-    const hit = countOf(usage?.cacheReadTokens)
-    const miss = countOf(usage?.uncachedInputTokens) + countOf(usage?.cacheWriteTokens)
-    const inputTokens = hit + miss
+  /**
+   * Split the next request into its fixed part (system prompt + tool schemas)
+   * and the message history carried into it.
+   *
+   * `projectedTokens`/`pressureTokens` are provider-anchored while the
+   * composition is heuristic. When both exist, scale the message share to the
+   * anchored total so a systematic CJK/JSON undercount does not shrink the
+   * history.
+   *
+   * @param breakdown - `contextBreakdown` projection, if any.
+   * @param pressure - `contextPressure` projection, if any.
+   * @returns the fixed part, the history and the whole next request.
+   */
+  function historyTokensOf(breakdown, pressure) {
+    const baseTokens = countOf(breakdown?.systemTokens) + countOf(breakdown?.toolsTokens)
     const projected = countOf(pressure?.projectedTokens)
     const lastPressure = countOf(pressure?.pressureTokens)
     const anchor = projected > 0 ? projected : lastPressure
     const heuristicHistory = countOf(breakdown?.messageTokens)
     const heuristicTotal = baseTokens + heuristicHistory
     const inferredHistory = anchor > baseTokens ? anchor - baseTokens : 0
-    const hasContext = anchor > 0 || breakdown !== undefined
-    // `projectedTokens`/`pressureTokens` are provider-anchored while the
-    // composition is heuristic. When both exist, scale the message share to
-    // the anchored total so a systematic CJK/JSON undercount does not shrink
-    // the history.
     const historyTokens =
       anchor > 0 && heuristicHistory > 0 && heuristicTotal > 0
         ? anchor * (heuristicHistory / heuristicTotal)
         : heuristicHistory > 0
           ? heuristicHistory
           : inferredHistory
-    const promptTokens = anchor > 0 ? anchor : historyTokens + baseTokens
+    const hasContext = anchor > 0 || breakdown !== undefined
+    return {
+      baseTokens,
+      historyTokens,
+      promptTokens: anchor > 0 ? anchor : historyTokens + baseTokens,
+      hasContext,
+    }
+  }
 
+  /**
+   * Session-average input rate: the observed cache-hit/cache-miss mix at the
+   * current tariff, falling back to the cache-miss rate before any usage.
+   *
+   * @param usage - `tokenUsage` projection, if any.
+   * @param tariff - resolved price row, or undefined for an unknown model.
+   * @returns the rate per token, the measured input tokens and the split.
+   */
+  function rateOf(usage, tariff) {
+    const hit = countOf(usage?.cacheReadTokens)
+    const miss = countOf(usage?.uncachedInputTokens) + countOf(usage?.cacheWriteTokens)
+    const inputTokens = hit + miss
     const ratePerMillion =
       tariff === undefined
         ? undefined
         : inputTokens > 0
           ? (hit * tariff.cacheHit + miss * tariff.cacheMiss) / inputTokens
           : tariff.cacheMiss
+    return { ratePerMillion, inputTokens, hit, miss }
+  }
+
+  function estimateNextTurn(params) {
+    const { usage, breakdown, pressure, selection, peak } = params
+    const tariffs = pricingOf(selection)
+    const tariff = tariffs === undefined ? undefined : tariffs[peak ? 'peak' : 'off']
+    const { baseTokens, historyTokens, promptTokens, hasContext } = historyTokensOf(
+      breakdown,
+      pressure,
+    )
+    const { ratePerMillion, inputTokens } = rateOf(usage, tariff)
 
     const priced = tariff !== undefined && ratePerMillion !== undefined
     const extraCny = priced && hasContext ? (historyTokens / 1e6) * ratePerMillion : undefined
@@ -597,14 +647,150 @@
   }
 
   /**
+   * One empty per-tariff bucket. The session ledger keeps two of these (peak and
+   * off-peak) so each measured token is priced at the tariff that was in force
+   * when it was spent, instead of one rate for the whole session.
+   * @returns a zeroed ledger.
+   */
+  function createLedger() {
+    return {
+      peak: { hit: 0, miss: 0, fresh: 0, turns: 0 },
+      off: { hit: 0, miss: 0, fresh: 0, turns: 0 },
+      seen: { hit: 0, miss: 0, turns: 0 },
+    }
+  }
+
+  /**
+   * @param ledger - a ledger to copy. @returns a detached copy.
+   */
+  function cloneLedger(ledger) {
+    const copy = createLedger()
+    for (const name of ['peak', 'off']) {
+      copy[name].hit = ledger[name].hit
+      copy[name].miss = ledger[name].miss
+      copy[name].fresh = ledger[name].fresh
+      copy[name].turns = ledger[name].turns
+    }
+    copy.seen.hit = ledger.seen.hit
+    copy.seen.miss = ledger.seen.miss
+    copy.seen.turns = ledger.seen.turns
+    return copy
+  }
+
+  /**
+   * Fold one observation into the session ledger, attributing everything spent
+   * since the previous observation to the tariff in force right now.
+   *
+   * The projections only expose cumulative usage and no per-turn timestamps, so
+   * this module samples them and stamps each delta with the clock it reads.
+   * Sampling happens on every re-render and at each tariff boundary, so a delta
+   * spanning a boundary is split at the boundary instead of being priced at one
+   * flat rate. The fresh-chat baseline is accumulated the same way: the turns
+   * completed since the last sample plus the history that was carried at that
+   * moment, so both sides of the comparison use the same time's prices.
+   *
+   * A shrinking cumulative counter means a different conversation took over
+   * this view, so the ledger restarts from that observation.
+   *
+   * @param state - the previous ledger, or undefined on the first observation.
+   * @param sample - cumulative usage, completed turns, the fixed baseline, the
+   *   carried history and the tariff in force.
+   * @returns the next ledger (a new object).
+   */
+  function ledgerStep(state, sample) {
+    const { hit, miss, turns, baseTokens, historyTokens, peak } = sample
+    const previous = state === undefined || state === null ? undefined : state
+    const shrank = previous !== undefined
+      && (hit + miss < previous.seen.hit + previous.seen.miss || turns < previous.seen.turns)
+    const next = previous === undefined || shrank ? createLedger() : cloneLedger(previous)
+    const from = previous === undefined || shrank ? createLedger().seen : previous.seen
+    const deltaHit = Math.max(0, hit - from.hit)
+    const deltaMiss = Math.max(0, miss - from.miss)
+    const deltaTurns = Math.max(0, turns - from.turns)
+    const bucket = next[peak ? 'peak' : 'off']
+    bucket.hit += deltaHit
+    bucket.miss += deltaMiss
+    bucket.turns += deltaTurns
+    if (deltaTurns > 0) bucket.fresh += deltaTurns * baseTokens + historyTokens
+    next.seen = { hit, miss, turns }
+    return next
+  }
+
+  /**
+   * Price both halves of the ledger with each bucket's own tariff.
+   *
+   * The baseline is valued at its bucket's observed cache-hit mix, so a token
+   * spent in peak hours is compared against a fresh-chat token in peak hours.
+   *
+   * @param ledger - the accumulated session ledger.
+   * @param tariffs - the priced model's `{ off, peak }` rows, or undefined.
+   * @returns the paid / fresh / extra figures and the per-tariff split.
+   */
+  function ledgerTotals(ledger, tariffs) {
+    if (ledger === undefined || ledger === null || tariffs === undefined) return undefined
+    const totals = {
+      paidCny: 0,
+      freshCny: 0,
+      paidTokens: 0,
+      freshTokens: 0,
+      peakTokens: 0,
+      offTokens: 0,
+      completed: 0,
+      peakTurns: 0,
+      offTurns: 0,
+    }
+    for (const name of ['peak', 'off']) {
+      const bucket = ledger[name]
+      const price = tariffs[name]
+      const tokens = bucket.hit + bucket.miss
+      const ratePerMillion = tokens > 0
+        ? (bucket.hit * price.cacheHit + bucket.miss * price.cacheMiss) / tokens
+        : price.cacheMiss
+      const paid = (bucket.hit * price.cacheHit + bucket.miss * price.cacheMiss) / 1e6
+      const fresh = (bucket.fresh / 1e6) * ratePerMillion
+      totals.paidCny += paid
+      totals.freshCny += fresh
+      totals.paidTokens += tokens
+      totals.freshTokens += bucket.fresh
+      totals.completed += bucket.turns
+      if (name === 'peak') {
+        totals.peakTokens = tokens
+        totals.peakTurns = bucket.turns
+      } else {
+        totals.offTokens = tokens
+        totals.offTurns = bucket.turns
+      }
+    }
+    const measured = totals.paidTokens > 0
+    const extraCny = Math.max(0, totals.paidCny - totals.freshCny)
+    const extraTokens = Math.max(0, totals.paidTokens - totals.freshTokens)
+    return {
+      priced: true,
+      measured,
+      completed: totals.completed,
+      peakTokens: totals.peakTokens,
+      offTokens: totals.offTokens,
+      peakTurns: totals.peakTurns,
+      offTurns: totals.offTurns,
+      paidTokens: measured ? totals.paidTokens : undefined,
+      freshTokens: measured ? totals.freshTokens : undefined,
+      extraTokens: measured ? extraTokens : undefined,
+      paidCny: measured ? totals.paidCny : undefined,
+      freshCny: measured ? totals.freshCny : undefined,
+      extraCny: measured ? extraCny : undefined,
+    }
+  }
+
+  /**
    * Pick the dot tone from the configured metric and thresholds.
    * @param settings - normalized settings.
    * @param turns - completed turns.
-   * @param estimate - the current estimate.
+   * @param estimate - the current next-turn estimate.
    * @param loaded - whether the turn projection has arrived.
+   * @param session - the cumulative session estimate.
    * @returns `green`, `yellow`, `red`, or `idle`.
    */
-  function toneOf(settings, turns, estimate, loaded) {
+  function toneOf(settings, turns, estimate, loaded, session) {
     let value
     let green
     let yellow
@@ -613,6 +799,11 @@
       value = estimate.extraCny
       green = settings.costGreen
       yellow = settings.costYellow
+    } else if (settings.metric === 'total') {
+      if (session === undefined || !session.priced || session.extraCny === undefined) return 'idle'
+      value = session.extraCny
+      green = settings.totalGreen
+      yellow = settings.totalYellow
     } else {
       if (!loaded) return 'idle'
       value = turns
@@ -1046,7 +1237,7 @@
 
       /** @param value - threshold number. @returns a plain editable string. */
       function formatInput(value, metric) {
-        return metric === 'cost' ? String(value) : String(Math.round(value))
+        return metric === 'turns' ? String(Math.round(value)) : String(value)
       }
 
       /** The bundle's stylesheet as one React element, removed with the surface. */
@@ -1103,7 +1294,7 @@
               className: 'dshTurnCost_input',
               type: 'number',
               min: '0',
-              step: metric === 'cost' ? '0.01' : '1',
+              step: metric === 'turns' ? '1' : '0.01',
               inputMode: 'decimal',
               value: draft,
               onChange: (event) => {
@@ -1151,6 +1342,7 @@
        */
       function Panel({
         estimate,
+        session,
         turnsLabel,
         settings,
         priceSource,
@@ -1165,23 +1357,37 @@
         onMouseEnter,
         onMouseLeave,
       }) {
-        const metricLabel = settings.metric === 'cost' ? t('settings.cost') : t('settings.turns')
-        const green = settings.metric === 'cost' ? settings.costGreen : settings.turnsGreen
-        const yellow = settings.metric === 'cost' ? settings.costYellow : settings.turnsYellow
-        const greenText =
+        const moneyMetric = settings.metric !== 'turns'
+        const metricLabel =
           settings.metric === 'cost'
-            ? formatCny(green)
-            : `${Math.round(green)} ${t('settings.unitTurns')}`
-        const yellowText =
+            ? t('settings.cost')
+            : settings.metric === 'total'
+              ? t('settings.total')
+              : t('settings.turns')
+        const green =
           settings.metric === 'cost'
-            ? formatCny(yellow)
-            : `${Math.round(yellow)} ${t('settings.unitTurns')}`
+            ? settings.costGreen
+            : settings.metric === 'total'
+              ? settings.totalGreen
+              : settings.turnsGreen
+        const yellow =
+          settings.metric === 'cost'
+            ? settings.costYellow
+            : settings.metric === 'total'
+              ? settings.totalYellow
+              : settings.turnsYellow
+        const greenText = moneyMetric ? formatCny(green) : `${Math.round(green)} ${t('settings.unitTurns')}`
+        const yellowText = moneyMetric ? formatCny(yellow) : `${Math.round(yellow)} ${t('settings.unitTurns')}`
         const current =
           settings.metric === 'cost'
             ? estimate.priced && estimate.extraCny !== undefined
               ? `≈ ${formatCost(estimate.extraCny)}`
               : '—'
-            : turnsLabel
+            : settings.metric === 'total'
+              ? session !== undefined && session.extraCny !== undefined
+                ? `≈ ${formatCost(session.extraCny)}`
+                : '—'
+              : turnsLabel
         const tariff = estimate.peak ? t('tariff.peak') : t('tariff.off')
         const modelText =
           estimate.model === undefined
@@ -1201,6 +1407,48 @@
                 : '—',
             emphasis: true,
           }),
+          h('div', { key: 'sessionDivider', className: 'dshTurnCost_divider' }),
+          h(Line, {
+            key: 'totalPaid',
+            label: t('panel.totalPaid'),
+            value:
+              session !== undefined && session.paidCny !== undefined
+                ? `≈ ${formatCost(session.paidCny)}`
+                : '—',
+          }),
+          h(Line, {
+            key: 'totalFresh',
+            label: t('panel.totalFresh'),
+            value:
+              session !== undefined && session.freshCny !== undefined
+                ? `≈ ${formatCost(session.freshCny)}`
+                : '—',
+          }),
+          h(Line, {
+            key: 'total',
+            label: t('panel.total'),
+            value:
+              session !== undefined && session.extraCny !== undefined
+                ? `≈ ${formatCost(session.extraCny)}`
+                : '—',
+            emphasis: true,
+          }),
+          session !== undefined && session.measured
+            ? h(Line, {
+                key: 'totalSplit',
+                label: t('panel.totalSplit'),
+                value: `${t('tariff.peakShort')} ${formatTokens(session.peakTokens)} · ${t(
+                  'tariff.offShort',
+                )} ${formatTokens(session.offTokens)} ${t('panel.tokens')}`,
+              })
+            : null,
+          session !== undefined && session.measured
+            ? h(
+                'div',
+                { key: 'totalSpan', className: 'dshTurnCost_note' },
+                `${t('panel.totalSpan')}: ${session.completed}`,
+              )
+            : null,
           h('div', { key: 'split', className: 'dshTurnCost_divider' }),
           h(Line, {
             key: 'continue',
@@ -1285,6 +1533,16 @@
                   },
                   t('settings.cost'),
                 ),
+                h(
+                  MetricButton,
+                  {
+                    active: settings.metric === 'total',
+                    onClick: () => {
+                      onMetric('total')
+                    },
+                  },
+                  t('settings.total'),
+                ),
               ),
             )
           : null
@@ -1298,7 +1556,7 @@
                 key: `green-${settings.metric}`,
                 label: t('settings.green'),
                 value: green,
-                unit: settings.metric === 'cost' ? t('settings.unitCost') : t('settings.unitTurns'),
+                unit: settings.metric === 'turns' ? t('settings.unitTurns') : t('settings.unitCost'),
                 metric: settings.metric,
                 onCommit: (value) => {
                   onThreshold('green', value)
@@ -1308,7 +1566,7 @@
                 key: `yellow-${settings.metric}`,
                 label: t('settings.yellow'),
                 value: yellow,
-                unit: settings.metric === 'cost' ? t('settings.unitCost') : t('settings.unitTurns'),
+                unit: settings.metric === 'turns' ? t('settings.unitTurns') : t('settings.unitCost'),
                 metric: settings.metric,
                 onCommit: (value) => {
                   onThreshold('yellow', value)
@@ -1356,6 +1614,7 @@
           ),
           displaySwitch,
           ...rows,
+          h('div', { className: 'dshTurnCost_note' }, t('panel.totalNote')),
           estimate.hasContext
             ? !estimate.priced && estimate.model !== undefined
               ? h('div', { className: 'dshTurnCost_note dshTurnCost_alert' }, t('panel.noPrice'))
@@ -1477,7 +1736,41 @@
           tariffTime = ''
         }
         const estimate = estimateNextTurn({ usage, breakdown, pressure, selection, peak })
-        const tone = toneOf(settings, turns, estimate, stats !== undefined)
+        /**
+         * The session ledger lives in a ref, one per conversation view, so two
+         * chats open side by side never share a running total. Every re-render
+         * (and every tariff-boundary wake-up) folds the usage measured since the
+         * last sample into the bucket of the clock reading at that moment, which
+         * is what keeps peak tokens at peak prices and off-peak tokens at
+         * off-peak prices instead of one session-wide average.
+         */
+        const ledgerRef = useRef(undefined)
+        const [session, setSession] = useState(undefined)
+        const sampleHit = countOf(usage?.cacheReadTokens)
+        const sampleMiss = countOf(usage?.uncachedInputTokens) + countOf(usage?.cacheWriteTokens)
+        const sampleContext = historyTokensOf(breakdown, pressure)
+        const modelKey = `${selection?.next?.model ?? ''}|${selection?.lastUsed?.model ?? ''}`
+        useEffect(() => {
+          const next = ledgerStep(ledgerRef.current, {
+            hit: sampleHit,
+            miss: sampleMiss,
+            turns,
+            baseTokens: sampleContext.baseTokens,
+            historyTokens: sampleContext.historyTokens,
+            peak,
+          })
+          ledgerRef.current = next
+          setSession(ledgerTotals(next, pricingOf(selection)))
+        }, [
+          sampleHit,
+          sampleMiss,
+          turns,
+          peak,
+          sampleContext.baseTokens,
+          sampleContext.historyTokens,
+          modelKey,
+        ])
+        const tone = toneOf(settings, turns, estimate, stats !== undefined, session)
         const open = hovered || pinned || focusWithin
         /**
          * Keep the displayed tariff honest without polling blindly: wake up at
@@ -1523,7 +1816,16 @@
           estimate.hasContext && estimate.priced && estimate.extraCny !== undefined
             ? `≈ ${formatCost(estimate.extraCny)}`
             : t('chip.costUnknown')
-        const valueLabel = settings.metric === 'cost' ? costLabel : turnsLabel
+        const totalLabel =
+          session !== undefined && session.priced && session.extraCny !== undefined
+            ? `≈ ${formatCost(session.extraCny)}`
+            : t('chip.costUnknown')
+        const valueLabel =
+          settings.metric === 'cost'
+            ? costLabel
+            : settings.metric === 'total'
+              ? totalLabel
+              : turnsLabel
         const toneText =
           tone === 'green'
             ? t('tone.green')
@@ -1532,7 +1834,12 @@
               : tone === 'red'
                 ? t('tone.red')
                 : t('tone.idle')
-        const basisLabel = settings.metric === 'cost' ? t('settings.cost') : t('settings.turns')
+        const basisLabel =
+          settings.metric === 'cost'
+            ? t('settings.cost')
+            : settings.metric === 'total'
+              ? t('settings.total')
+              : t('settings.turns')
         const tariffLabel = peak ? t('tariff.peak') : t('tariff.off')
         const tariffBadge = peak ? t('tariff.peakShort') : t('tariff.offShort')
         const summary = `${t('chip.title')} · ${valueLabel} · ${tariffLabel} · ${t('panel.colorBy')}: ${basisLabel} (${toneText}) · ${t('chip.pinHint')}`
@@ -1552,6 +1859,19 @@
               publishSettings({
                 ...settings,
                 costYellow: Math.max(settings.costGreen, value),
+              })
+            }
+          } else if (settings.metric === 'total') {
+            if (field === 'green') {
+              publishSettings({
+                ...settings,
+                totalGreen: value,
+                totalYellow: Math.max(settings.totalYellow, value),
+              })
+            } else {
+              publishSettings({
+                ...settings,
+                totalYellow: Math.max(settings.totalGreen, value),
               })
             }
           } else if (field === 'green') {
@@ -1638,6 +1958,7 @@
             ? h(Panel, {
                 key: 'panel',
                 estimate,
+                session,
                 turnsLabel,
                 settings,
                 priceSource: priceInfo.source,
