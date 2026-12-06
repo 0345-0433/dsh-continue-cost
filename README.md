@@ -53,18 +53,20 @@
 
 **累计多花**
 
-`≈ ¥0.0545` —— 这条对话**从开始到现在**，因为每轮都带着历史上下文，一共比“每轮都新开一个对话”多花了多少钱。它是过去时，回答“这条对话已经贵到什么程度了”，而不是“下一轮要不要开新对话”。
+`≈ ¥0.0545` —— 这条对话**从开始到现在**，每一轮“续聊比新开多花的钱”加起来一共多少。它是过去时，回答“这条对话已经贵到什么程度了”，而不是“下一轮要不要开新对话”。
 
 ```text
-累计多花 ≈ 本会话实测输入 token − 每轮都新开所需的输入
-每轮都新开所需的输入 ≈ 轮数 × (系统提示 + 工具) + 当前历史
+累计多花 ≈ Σ(每一轮完成时) 当时的历史 token × 当时的输入单价
 ```
 
-实测输入 token 取 `tokenUsage`（缓存命中 + 未命中 + 缓存写入，累计值），所以你不用相信启发式的历史占比，累计这一栏是拿真实用量算的。工具多步（一次提问里跑了好多轮工具）在两边同等处理，差额仍然归给上下文。
+它就是胶囊上那个「续聊差价」，只是**每完成一轮记一笔，再逐笔相加**：
 
-**按当时的价算，不取平均价。** 累计这一栏不会拿“当前这一刻的单价”去称整段会话：插件在本地持续采样用量，每段用量按采样时刻（至少每 30 秒一次，峰谷切换点立刻采样）当时的峰价或谷价分别计价，所以 11:58 花的和 12:02 花的各按各的价，跨时段的会话不会被摊成一个平均价。面板里「累计用量时段」一行会显示峰、谷各计入多少 token。
+- 每一笔用的是**那一刻**的历史 token 和**那一刻**的峰/谷价，所以 11:58 完成的一轮按峰价、12:02 完成的一轮按谷价，不会被摊成一个平均价；
+- 只算“带着历史多付的钱”：这一轮新写的内容、每次请求都要重发的系统提示与工具底价都不在差价里；
+- 页面隐藏或休眠期间没有采样，恢复时按当时时段补记这一笔；
+- 全部在本机累加，不新增网络请求、不上传内容；刷新或重开页面后从当下重新累计，旧用量不补。
 
-累加全部发生在浏览器里：不新增网络请求，不上传任何对话内容，只读本机已有投影 + 本地价格表。刷新或重开页面后从当下重新累计，已有用量记入当时时段（所以刚刷新时峰/谷的拆分是近似的，金额随后续轮次继续精确累加）。
+因此这个数会**明显小于**上面那行“已付输入费”，差额就是新内容与底价的部分——那部分不算在上下文头上。面板里「累计用量时段」一行会显示峰、谷各记了多少 token。
 
 ### 为什么会有差价
 
@@ -121,16 +123,18 @@
 新开费用 ≈ (下一轮上下文 token − 历史 token) / 1,000,000 × 平均 token 单价
 差额 ≈ 历史 token / 1,000,000 × 平均 token 单价
 
-累计多花 ≈ max(0, Σ峰(已付) − Σ峰(新开基准) + Σ谷(已付) − Σ谷(新开基准))
+累计多花 ≈ Σ(每一轮) 该轮完成时的历史 token / 1,000,000 × 该轮完成时的峰/谷单价
 已付(时段) = 该时段的命中 token × 命中价 + 未命中 token × 未命中价
-新开基准(时段) = (该时段新增轮数 × (系统提示 + 工具) + 当时历史) × 该时段平均单价
+若每轮都新开 = 已付 − 累计多花
 ```
 
-- 每个时段用**自己的**价格行计价：峰时用量按峰价、谷时用量按谷价，不做跨时段平均。分桶发生在本地采样时刻（每 ≤30 秒一次 + 峰谷边界），因此一段跨过 12:00 的会话会被拆成两段计价。
-- 平均 token 单价按对应时段桶里的缓存命中/未命中比例；新开基准也用同一时段的单价，保证两边可比。
-- 累计多花用**实测**的累计输入 token 减基准，因此不依赖历史占比的启发式；但“每轮都新开”的基准仍按当前系统提示/工具与当时历史推算，轮数多了以后它只是一个近似。中途换模型时两边都按当前模型的价格表重算。
+- 累计用的是**与胶囊同一个差额公式**，只是每完成一轮记一笔、逐笔相加；不是“所有因上下文花的钱”，也不是“每个内部请求各算一次”。
+- 每笔账在用量的采样时刻落袋（≤30 秒一次，峰谷边界立即采样），用的是那一刻的峰/谷价，因此跨 12:00 / 18:00 的会话会被拆成峰、谷两段，不做全程平均。
+- 新内容的未命中 token 与每请求固定的系统提示/工具底价不在差额里，所以「累计多花」恒小于「已付输入费」，两者之差就是新内容与底价。
+- 历史占比取采样时刻的 `历史 / (系统提示 + 工具 + 历史)`；中途换模型时按当前模型价格表重算。
 - 页面隐藏或机器休眠期间没有采样，恢复后那一段会按恢复时刻的时段计价；刷新或重开页面后从当下重新累计。
 - 回答本身在两种做法下费用相同，不计入差额；只比较输入侧。
+- 备注：一轮提问内部往往有几十次模型调用，每次都会重发整个上下文。所以「每轮记一笔差额」是插件自己的口径（与胶囊一致），不等于账单上逐请求累加的总额。
 - 峰时：北京时间周一至周五（不含法定节假日）09:00–12:00、14:00–18:00；其余时段、周末、调休上班周末、法定节假日全天为谷时（见上一节）。
 - 下一轮上下文取 `contextPressure.projectedTokens`（缺失时退回 `pressureTokens`），历史消息占比取 `contextBreakdown`；两者都没有时显示「上下文数据还没准备好」，而不是硬猜。
 - 跨过峰谷边界会在半秒内自动更新，另有 30 秒轮询兜底。
@@ -141,13 +145,13 @@
 
 **1. 本地文件夹（推荐给朋友之间分享）**
 
-1. 下载 `dsh-continue-cost-1.4.0.zip` 并解压，得到 `dsh-continue-cost` 文件夹，放到固定位置。
+1. 下载 `dsh-continue-cost-1.4.1.zip` 并解压，得到 `dsh-continue-cost` 文件夹，放到固定位置。
 2. DSH：**设置 → 插件 → 添加插件**，选择这个包含 `package.json` 的文件夹。
 3. **完全退出 DSH 再打开**（Host 端的价格/节假日路由要重启才挂载）。
 
 **2. npm（发布后可用）**
 
-在 DSH 里用插件管理器安装：`plugin_manager` 的 `install_bundle`，target 填 `dsh-continue-cost@1.4.0`；如果这台 DSH 自带 `dsh` 命令，也可以 `dsh plugin add dsh-continue-cost`（profile 名按你的安装，桌面版一般是 `desktop`）。
+在 DSH 里用插件管理器安装：`plugin_manager` 的 `install_bundle`，target 填 `dsh-continue-cost@1.4.1`；如果这台 DSH 自带 `dsh` 命令，也可以 `dsh plugin add dsh-continue-cost`（profile 名按你的安装，桌面版一般是 `desktop`）。
 
 **3. GitHub Release**：从 Releases 下载 zip，按方式 1 安装。
 
@@ -175,9 +179,9 @@
 ## 限制
 
 - 历史 token 占比是按 `contextBreakdown` 缩放到 provider 锚定总量的启发式，不是精确分桶。
-- 累计口径假设“每轮都新开”的系统提示与工具 schema 大小一直等于当前值；DSH 升级或工具增减会让基准偏移。
-- 平均单价按整个会话累计缓存比例，下一轮缓存状态变化会让实际值偏离。
-- 累计的峰/谷拆分靠本地采样（≤30 秒一次）：页面隐藏、机器休眠或长时间不刷新时，那一段会整体记到恢复时刻的时段；刷新后从当下重新累计，已有用量记入当时时段。
+- 累计多花每轮记一笔“历史 token × 该轮单价”，用的是该轮完成那一刻的历史与平均单价；一轮内部的多次模型调用合并成一个差额，与胶囊同口径，所以它不是账单级的逐请求对账。
+- 缓存命中价按当时价格行取；若某次请求实际没有命中缓存（例如冷启动），真实花费会高于这里显示的“多花”。
+- 累计的峰/谷拆分靠本地采样（≤30 秒一次）：页面隐藏、机器休眠或长时间不刷新时，那一轮的差额会按恢复时刻的时段记入；刷新后从当下重新累计。
 - 中途切换模型时累计用量按当前模型价格折算。
 - 节假日解析依赖 gov.cn 通知的固定文本结构；结构变化时回退缓存/内置。
 - 已内置 2026 年表；2027 年表来自官方通知；更久远年份依赖自动发现。
@@ -192,7 +196,7 @@
 
 ## English
 
-**dsh-continue-cost** is a DeepSeek Harness plugin that shows the completed turn count, the extra context cost of **continuing this conversation instead of starting a fresh one**, and — since 1.4.0 — the **cumulative amount this session has already overpaid for carrying its history**, measured from real cumulative input tokens minus the "every turn started fresh" baseline. Most cost plugins report money already spent; this one helps you decide whether to start over. Badge thresholds (green/yellow/red) apply to turns, to the next-turn delta, or to the session total.
+**dsh-continue-cost** is a DeepSeek Harness plugin that shows the completed turn count, the extra context cost of **continuing this conversation instead of starting a fresh one**, and — since 1.4.0 — the **cumulative amount this session has already overpaid for carrying its history**: at each local sample it prices the carried-history share of the cache-hit tokens at the peak or off-peak cache-hit rate in force at that moment, so new content and the per-request system/tool baseline are never charged to the context. Most cost plugins report money already spent; this one helps you decide whether to start over. Badge thresholds (green/yellow/red) apply to turns, to the next-turn delta, or to the session total.
 
 The chip carries a small **peak / off** badge that flips by itself at the official boundaries (09:00 / 12:00 / 14:00 / 18:00 Beijing on weekdays, and midnight for weekends and statutory holidays), and refreshes immediately when the window is restored after sleep or minimisation. The panel spells out the tariff in force together with the Beijing time it was derived from. The session total is accumulated locally: each sample is priced at the peak or off-peak rate in force at that moment (at least every 30 s, plus every boundary), never at one session-wide average, and the panel shows how many tokens landed in each tariff.
 

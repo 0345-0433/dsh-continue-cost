@@ -1,9 +1,9 @@
 {
   "name": "dsh-continue-cost",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": false,
   "license": "MIT",
-  "description": "DSH 插件：显示对话轮数、续聊差价与累计多花 —— 续聊比新开多花多少钱、这条对话为止因上下文一共多花了多少，按官方峰谷时段自动切换。Turn count, next-turn carry-over delta and the cumulative overpay of this session, switching between peak and off-peak tariffs automatically.",
+  "description": "DSH 鎻掍欢锛氭樉绀哄璇濊疆鏁般€佺画鑱婂樊浠蜂笌绱澶氳姳 鈥斺€?缁亰姣旀柊寮€澶氳姳澶氬皯閽便€佽繖鏉″璇濅负姝㈠洜涓婁笅鏂囦竴鍏卞鑺变簡澶氬皯锛屾寜瀹樻柟宄拌胺鏃舵鑷姩鍒囨崲銆俆urn count, next-turn carry-over delta and the cumulative overpay of this session, switching between peak and off-peak tariffs automatically.",
   "author": {
     "name": "0345-0433",
     "url": "https://github.com/0345-0433"

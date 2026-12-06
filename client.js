@@ -253,7 +253,7 @@
     'panel.total': '累计因上下文多花',
     'panel.totalSpan': '覆盖轮数',
     'panel.totalSplit': '累计用量时段',
-    'panel.totalNote': '累计 = 本会话实测输入 token − 每轮都新开所需的输入（系统提示 + 工具 × 轮数 + 一次历史）。用量按采样时刻（至少每 30 秒一次，峰谷切换点也会立刻采样）当时的峰价或谷价计入，不做全程平均；窗口隐藏或休眠的那一段会在恢复时按当时的时段计入。累加全在本机完成；刷新或重开页面后从当前时刻重新累计，已有用量记入当时时段。实际以账户扣费为准。',
+    'panel.totalNote': '累计 = 每完成一轮，就把那一轮「续聊比新开多花」的差额记一笔，再逐笔相加，和胶囊上的多花金额同口径。每笔用的是那一刻的历史 token 与那一刻的峰/谷价，所以 11:58 完成的一轮按峰价、12:02 完成的一轮按谷价，不做全程平均。只算带着历史多付的钱：不含这一轮新写的内容，也不含每次请求都要重发的系统提示与工具底价，所以它会小于上面的「已付输入费」。页面隐藏或休眠期间没有采样，恢复时按当时时段补记这一轮；累加全在本机完成，刷新或重开页面后从当前时刻重新累计。实际以账户扣费为准。',
     'panel.continue': '继续当前对话（下一轮上下文）',
     'panel.fresh': '新开对话（同一轮上下文）',
     'panel.history': '历史上下文',
@@ -319,7 +319,7 @@
     'panel.total': 'Extra paid for carry-over',
     'panel.totalSpan': 'Turns covered',
     'panel.totalSplit': 'Usage by tariff',
-    'panel.totalNote': 'Total = measured session input tokens − what starting every turn fresh would need (system prompt + tools × turns + one history). Usage is stamped with the peak or off-peak rate in force at each sample (at least every 30 s, and right at each tariff boundary) rather than one session-wide average; a stretch spent while the window was hidden or the machine slept is stamped when it resumes. The accumulation is local: reloading restarts it from that moment, attributing the existing usage to the tariff then. Actual billing may differ.',
+    'panel.totalNote': 'Total = one entry per completed turn: that turn\'s delta between continuing and starting fresh, booked and summed, the same figure the chip shows for the next turn. Each entry uses the carried history and the peak or off-peak rate in force right then, so a turn finished at 11:58 keeps the peak rate while one finished at 12:02 gets off-peak — never one session-wide average. Only what carrying history costs extra is counted: the current turn\'s own new tokens and the system-prompt/tool baseline that every request re-sends anyway are excluded, so it stays below the paid input fee above. A stretch spent while the window was hidden or the machine slept is booked with the tariff in force when it resumes. The accumulation is local: reloading restarts it from that moment. Actual billing may differ.',
     'panel.continue': 'Continue this chat (next-turn context)',
     'panel.fresh': 'Fresh chat (same-turn context)',
     'panel.history': 'History context',
@@ -654,9 +654,9 @@
    */
   function createLedger() {
     return {
-      peak: { hit: 0, miss: 0, fresh: 0, turns: 0 },
-      off: { hit: 0, miss: 0, fresh: 0, turns: 0 },
-      seen: { hit: 0, miss: 0, turns: 0 },
+      peak: { hit: 0, miss: 0, fresh: 0, carry: 0, extra: 0, turns: 0 },
+      off: { hit: 0, miss: 0, fresh: 0, carry: 0, extra: 0, turns: 0 },
+      seen: { hit: 0, miss: 0, turns: 0, history: 0 },
     }
   }
 
@@ -669,11 +669,14 @@
       copy[name].hit = ledger[name].hit
       copy[name].miss = ledger[name].miss
       copy[name].fresh = ledger[name].fresh
+      copy[name].carry = ledger[name].carry
+      copy[name].extra = ledger[name].extra
       copy[name].turns = ledger[name].turns
     }
     copy.seen.hit = ledger.seen.hit
     copy.seen.miss = ledger.seen.miss
     copy.seen.turns = ledger.seen.turns
+    copy.seen.history = ledger.seen.history
     return copy
   }
 
@@ -694,11 +697,12 @@
    *
    * @param state - the previous ledger, or undefined on the first observation.
    * @param sample - cumulative usage, completed turns, the fixed baseline, the
-   *   carried history and the tariff in force.
+   *   carried history, the session's average input rate (money per token) and
+   *   the tariff in force.
    * @returns the next ledger (a new object).
    */
   function ledgerStep(state, sample) {
-    const { hit, miss, turns, baseTokens, historyTokens, peak } = sample
+    const { hit, miss, turns, baseTokens, historyTokens, rate, peak } = sample
     const previous = state === undefined || state === null ? undefined : state
     const shrank = previous !== undefined
       && (hit + miss < previous.seen.hit + previous.seen.miss || turns < previous.seen.turns)
@@ -711,16 +715,32 @@
     bucket.hit += deltaHit
     bucket.miss += deltaMiss
     bucket.turns += deltaTurns
-    if (deltaTurns > 0) bucket.fresh += deltaTurns * baseTokens + historyTokens
-    next.seen = { hit, miss, turns }
+    /**
+     * One turn's delta is priced exactly the way the chip prices the next
+     * turn: the history that had to be re-sent × the session's average input
+     * rate. The ledger books one such delta per completed turn, so the running
+     * total is "turn deltas summed" — not every internal model call priced
+     * separately.
+     */
+    if (deltaTurns > 0) {
+      const carriedHistory = from.history > 0 ? from.history : historyTokens
+      const perTurn = Number.isFinite(rate) ? (carriedHistory / 1e6) * rate : 0
+      bucket.extra += deltaTurns * perTurn
+      bucket.carry += deltaTurns * carriedHistory
+      bucket.fresh += deltaTurns * baseTokens + carriedHistory
+    }
+    next.seen = { hit, miss, turns, history: historyTokens }
     return next
   }
 
   /**
    * Price both halves of the ledger with each bucket's own tariff.
    *
-   * The baseline is valued at its bucket's observed cache-hit mix, so a token
-   * spent in peak hours is compared against a fresh-chat token in peak hours.
+   * The extra half needs no repricing: every turn's delta was already priced
+   * with the rate in force when that turn completed, so a peak turn keeps the
+   * peak rate even if the session later runs into off-peak hours. The fresh
+   * half is the remainder of what was actually paid, which keeps
+   * "fresh + extra = paid" true by construction.
    *
    * @param ledger - the accumulated session ledger.
    * @param tariffs - the priced model's `{ off, peak }` rows, or undefined.
@@ -733,6 +753,8 @@
       freshCny: 0,
       paidTokens: 0,
       freshTokens: 0,
+      extraCny: 0,
+      extraTokens: 0,
       peakTokens: 0,
       offTokens: 0,
       completed: 0,
@@ -743,13 +765,14 @@
       const bucket = ledger[name]
       const price = tariffs[name]
       const tokens = bucket.hit + bucket.miss
-      const ratePerMillion = tokens > 0
-        ? (bucket.hit * price.cacheHit + bucket.miss * price.cacheMiss) / tokens
-        : price.cacheMiss
       const paid = (bucket.hit * price.cacheHit + bucket.miss * price.cacheMiss) / 1e6
-      const fresh = (bucket.fresh / 1e6) * ratePerMillion
+      const extra = bucket.extra === undefined ? 0 : bucket.extra
+      const carry = bucket.carry === undefined ? 0 : bucket.carry
+      const fresh = Math.max(0, paid - extra)
       totals.paidCny += paid
       totals.freshCny += fresh
+      totals.extraCny += extra
+      totals.extraTokens += carry
       totals.paidTokens += tokens
       totals.freshTokens += bucket.fresh
       totals.completed += bucket.turns
@@ -762,8 +785,8 @@
       }
     }
     const measured = totals.paidTokens > 0
-    const extraCny = Math.max(0, totals.paidCny - totals.freshCny)
-    const extraTokens = Math.max(0, totals.paidTokens - totals.freshTokens)
+    const extraCny = Math.max(0, totals.extraCny)
+    const extraTokens = Math.max(0, totals.extraTokens)
     return {
       priced: true,
       measured,
@@ -1749,6 +1772,13 @@
         const sampleHit = countOf(usage?.cacheReadTokens)
         const sampleMiss = countOf(usage?.uncachedInputTokens) + countOf(usage?.cacheWriteTokens)
         const sampleContext = historyTokensOf(breakdown, pressure)
+        /**
+         * Average input rate (money per token) of the session's observed mix.
+         * A completed turn books its delta at the rate in force right then, so
+         * a turn finished at peak keeps the peak rate even if the session runs
+         * into off-peak hours later.
+         */
+        const sampleRate = estimate === undefined ? undefined : estimate.rate
         const modelKey = `${selection?.next?.model ?? ''}|${selection?.lastUsed?.model ?? ''}`
         useEffect(() => {
           const next = ledgerStep(ledgerRef.current, {
@@ -1757,6 +1787,7 @@
             turns,
             baseTokens: sampleContext.baseTokens,
             historyTokens: sampleContext.historyTokens,
+            rate: sampleRate,
             peak,
           })
           ledgerRef.current = next
@@ -1768,6 +1799,7 @@
           peak,
           sampleContext.baseTokens,
           sampleContext.historyTokens,
+          sampleRate,
           modelKey,
         ])
         const tone = toneOf(settings, turns, estimate, stats !== undefined, session)
